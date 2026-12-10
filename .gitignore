@@ -1,0 +1,23 @@
+# 依赖（npm install 生成）
+node_modules/
+
+# adb 二进制不进仓库：这是 Google platform-tools 的 Windows 专有二进制（~8MB），
+# 不适合随源码分发。server.js 会自动回退到 PATH 上的 adb，或 --adb 指定。
+vendor/adb.exe
+vendor/AdbWinApi.dll
+vendor/AdbWinUsbApi.dll
+
+# 运行时产物
+*.log
+mc-*.log
+screenshot*.png
+acceptance*.png
+page_control*.png
+verify_phone*.png
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

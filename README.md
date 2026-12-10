@@ -1,0 +1,122 @@
+# mobile-connecter
+
+多设备 Android 屏幕串流与控制服务：**一台设备一条独立流**，浏览器实时看画面 + 点按/滑动/按键。
+
+零框架依赖（只有 `@yume-chan/scrcpy` 用于控制消息序列化），纯 Node + 原生 WebSocket + WebCodecs。
+
+## 为什么不是直接用 scrcpy 插件
+
+现成的 DSH 插件（`dsh-android-tool`）是**单例流**：`this.stream` 只有一个实例，换设备不换流，导致 `selectedSerial` 和 `stream.serial` 不同步 —— 这就是「拔掉板子换成手机后，画面还卡在板子上」的根因。
+
+本项目把流做成 `Map<serial, Stream>`：每台设备独立一条流，设备掉线只清自己那份。
+
+## 特性
+
+| 特性 | 说明 |
+|---|---|
+| **多设备并行** | 每台设备独立 `Stream` 实例，互不干扰；3 秒轮询自动清理掉线设备的流 |
+| **环形缓冲** | `ByteQueue` 替代 `Buffer.concat` 的 O(n²) 写法 |
+| **stall 自愈** | 4 秒收不到帧 → 强制 `resetVideo` 逼关键帧；6 秒仍无 → 整条流重启 |
+| **GOP 缓存** | 新客户端连上先回放整段 GOP（关键帧起），不会抛 `A key frame is required` |
+| **实时控制** | 点按 / 拖动滑动 / 滚轮 / 遥控按键，走 scrcpy control 通道（约 20–30ms 往返） |
+| **截图降级** | 视频不可用时退回 `adb exec-out screencap` |
+| **零 native 依赖** | WebCodecs 硬解，不需要 ffmpeg / 原生解码库 |
+
+## 环境要求
+
+- **Node.js ≥ 20**（用到 `node:timers/promises`、ESM）
+- **adb** —— 优先级：`--adb` 参数 > `ADB_PATH` 环境变量 > 本仓库 `vendor/adb.exe` > PATH 上的 `adb`
+- **一台 Android 设备**，开启 USB 调试或无线调试
+- **Chromium 系浏览器**（需要 WebCodecs）
+
+## 快速开始
+
+```bash
+npm install
+node server.js
+```
+
+打开 http://127.0.0.1:8890 ，下拉选设备 → 点「启动流」。
+
+### 命令行参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--port <n>` | `8890` | HTTP 监听端口（环境变量 `PORT`） |
+| `--adb <path>` | 自动探测 | adb 可执行文件路径（环境变量 `ADB_PATH`） |
+| `--server <path>` | `vendor/scrcpy-server` | scrcpy-server 文件（环境变量 `SCRCPY_SERVER`） |
+
+## HTTP / WebSocket 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | 控制台页面 |
+| GET | `/api/devices` | 设备列表 + 各流状态 |
+| POST | `/api/start` | 启动某设备流，body `{serial}` |
+| POST | `/api/stop` | 停止某设备流，body `{serial}` |
+| POST | `/api/reset` | 强制吐关键帧，body `{serial}` |
+| GET | `/shot?serial=<s>` | 截图（PNG） |
+| GET | `/healthz` | 健康检查 + adb 可用性 |
+| WS | `/stream?serial=<s>` | 订阅视频（二进制）+ 控制（文本 JSON） |
+
+### WebSocket 帧格式
+
+**服务端 → 浏览器**
+
+- 文本帧：`{"type":"meta","serial","codec","width","height","running"}` —— 编码格式与尺寸
+- 文本帧：`{"type":"status","event":"reset","serial","reason"}` —— 旧画面作废
+- 二进制帧：`[flags:1][timestamp:float64 BE:8][H.264 Annex-B]`
+  - `flags` bit0 = 关键帧
+
+**浏览器 → 服务端**
+
+```jsonc
+{"type":"touch","action":"down"|"up"|"move"|"cancel","x":123,"y":456}
+{"type":"key","keyCode":20}
+{"type":"scroll","direction":"up"|"down"|"left"|"right","amount":3}
+{"type":"text","text":"hello"}
+{"type":"resetVideo"}
+```
+
+> 触摸坐标是**视频坐标系** `0..meta.width / 0..meta.height`，不是像素、不是 0..1。
+> 换算必须先扣掉 letterbox 黑边再除以 scale，否则画布比视频宽时点哪儿都往右偏。
+
+## 目录结构
+
+```
+protocol.js      纯函数：codec/session/帧头/AnnexB/SPS-PPS 解析 + ByteQueue
+ws.js            零依赖 WebSocket 帧编解码
+stream.js        单设备 Stream：视频接收 + 控制 + GOP 缓存 + stall watchdog
+server.js        Map<serial, Stream> + 设备轮询 + HTTP/WS 路由
+index.html       浏览器控制台
+test-protocol.mjs  protocol.js 自测（含 ByteQueue 等价性与性能对照）
+test-stream.mjs    stream.js 自测（含环形缓冲别名回归）
+vendor/
+  scrcpy-server  Genymobile scrcpy server（Apache-2.0，必需）
+```
+
+## 自测
+
+```bash
+node test-protocol.mjs
+node test-stream.mjs
+```
+
+两个脚本都不需要设备，纯合成数据驱动。
+
+## 已知限制
+
+- **静止画面到不了 30fps** —— scrcpy 的设计是画面不变就不发帧，`max_fps=30` 只是上限不是保证。实测静止约 12fps、运动峰值约 22fps。这不是 bug，改协议也解决不了（要恒定帧率得用补重复帧的方案，那需要桌面合成器）。
+- **app 私有数据仍需 root** —— `/data/data/<pkg>` 无 root 访问不了，与本项目无关。
+- **Windows 的 adb 二进制不分发** —— 见 `.gitignore`，请自行安装 Android platform-tools。
+
+## 第三方
+
+| 组件 | 版本 | 许可证 | 用途 |
+|---|---|---|---|
+| [@yume-chan/scrcpy](https://github.com/yume-chan/ya-webadb) | 3.0.0-beta.5 | MIT | scrcpy 控制消息序列化 |
+| [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) `scrcpy-server` | 5.0.1 | Apache-2.0 | 设备端屏幕采集与编码 |
+
+## 许可证
+
+MIT

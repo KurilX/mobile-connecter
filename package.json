@@ -1,0 +1,10 @@
+{
+  "name": "android-multidevice",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "多设备 scrcpy 视频/控制服务：Map<serial, Stream>，每台设备独立一条流，带 stall 自愈",
+  "dependencies": {
+    "@yume-chan/scrcpy": "3.0.0-beta.5"
+  }
+}

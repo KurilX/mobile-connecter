@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>多设备 scrcpy 控制台</title>
+<style>
+  :root { color-scheme: dark }
+  * { box-sizing: border-box }
+  html,body { height:100% }
+  body {
+    margin:0; background:#0d1117; color:#e6edf3;
+    font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;
+    display:flex; flex-direction:column;
+  }
+  header {
+    display:flex; gap:8px; align-items:center; flex-wrap:wrap;
+    padding:10px 14px; background:#161b22; border-bottom:1px solid #30363d;
+  }
+  h1 { font-size:15px; margin:0; font-weight:600; white-space:nowrap }
+  select, button {
+    background:#21262d; color:#e6edf3; border:1px solid #30363d;
+    border-radius:6px; padding:6px 10px; font-size:13px;
+  }
+  select { min-width:230px }
+  button { cursor:pointer }
+  button:hover { background:#30363d }
+  button:disabled { opacity:.45; cursor:not-allowed }
+  .pill {
+    padding:3px 10px; border-radius:999px; background:#21262d;
+    font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap;
+  }
+  .ok   { background:rgba(31,111,235,.22); color:#79c0ff }
+  .good { background:rgba(35,134,54,.22);  color:#7ee787 }
+  .bad  { background:rgba(218,54,51,.22);  color:#ff7b72 }
+  .warn { background:rgba(187,128,9,.22);  color:#e3b341 }
+  .spacer { flex:1 }
+  main {
+    flex:1; display:flex; align-items:center; justify-content:center;
+    padding:14px; overflow:hidden; min-height:0;
+  }
+  canvas {
+    background:#000; border-radius:10px; border:1px solid #30363d;
+    max-width:100%; max-height:100%; object-fit:contain;
+    box-shadow:0 8px 32px rgba(0,0,0,.5);
+    /* 关键：不关掉的话浏览器手势会吃掉 pointer 事件，表现为「点了没反应」 */
+    touch-action:none;
+    cursor:crosshair;
+  }
+  #empty { color:#8b949e; text-align:center }
+  #empty .big { font-size:40px; display:block; margin-bottom:8px }
+  footer {
+    display:flex; flex-wrap:wrap; gap:6px; justify-content:center; align-items:center;
+    padding:8px 10px; background:#161b22; border-top:1px solid #30363d;
+  }
+  footer .sep { width:1px; height:22px; background:#30363d; margin:0 4px }
+  footer .hint { color:#8b949e; font-size:12px }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>多设备 scrcpy</h1>
+  <select id="devSel" title="选择设备"><option value="">— 加载中 —</option></select>
+  <button id="btnStart">启动流</button>
+  <button id="btnStop">停止流</button>
+  <button id="btnReset" title="强制编码器吐关键帧">刷新画面</button>
+  <span class="pill" id="conn">未连接</span>
+  <span class="pill" id="fpsDec">解码 -- fps</span>
+  <span class="pill" id="fpsRen">渲染 -- fps</span>
+  <span class="pill" id="res">-- × --</span>
+  <span class="pill" id="codec">--</span>
+  <div class="spacer"></div>
+  <button id="btnShot">截图</button>
+  <button id="btnFs">全屏</button>
+</header>
+
+<main>
+  <div id="empty"><span class="big">📱</span>选一台设备，点「启动流」</div>
+  <canvas id="screen" hidden></canvas>
+</main>
+
+<footer>
+  <button data-key="4">◀ 返回</button>
+  <button data-key="3">● 主页</button>
+  <button data-key="187">▢ 多任务</button>
+  <button data-key="26">⏻ 电源</button>
+  <span class="sep"></span>
+  <button data-key="24">音量+</button>
+  <button data-key="25">音量-</button>
+  <span class="sep"></span>
+  <button data-key="19">↑</button>
+  <button data-key="20">↓</button>
+  <button data-key="21">←</button>
+  <button data-key="22">→</button>
+  <button data-key="23">确定</button>
+  <span class="sep"></span>
+  <span class="hint">画布：点击=点按 · 拖动=滑动 · 滚轮=滚动</span>
+</footer>
+
+<script>
+(() => {
+  'use strict'
+  const $ = (id) => document.getElementById(id)
+  const canvas = $('screen')
+  const ctx = canvas.getContext('2d', { alpha: false })
+  const empty = $('empty')
+
+  const TARGET_FPS = 30
+  const FRAME_INTERVAL = 1000 / TARGET_FPS
+
+  let ws = null
+  let decoder = null
+  let lastMeta = null
+  let currentFrame = null
+  let dropUntilKey = false
+  let reconnectDelay = 500
+  let pollTimer = 0
+  let currentSerial = ''
+  let pointerActive = false
+  let decCount = 0, renCount = 0, lastStatAt = performance.now()
+
+  // ---------- UI ----------
+  function setConn(text, cls) {
+    const el = $('conn'); el.textContent = text; el.className = 'pill ' + (cls || '')
+  }
+  function showCanvas() { empty.hidden = true; canvas.hidden = false }
+
+  // ---------- 设备列表 ----------
+  async function loadDevices() {
+    try {
+      const r = await fetch('/api/devices', { cache: 'no-store' })
+      const j = await r.json()
+      const sel = $('devSel')
+      const prev = sel.value
+      sel.innerHTML = ''
+      const online = (j.devices || []).filter((d) => d.state === 'device')
+      if (online.length === 0) {
+        sel.innerHTML = '<option value="">— 没有在线设备 —</option>'
+        return
+      }
+      for (const d of online) {
+        const opt = document.createElement('option')
+        opt.value = d.serial
+        const st = d.stream
+        const mark = st && st.running ? ' ●' : ''
+        opt.textContent = `${d.serial}  ${d.model || d.product || ''}${mark}`
+        sel.appendChild(opt)
+      }
+      if (prev && online.some((d) => d.serial === prev)) sel.value = prev
+    } catch (e) {
+      setConn('设备列表失败: ' + e.message, 'bad')
+    }
+  }
+
+  async function postJson(path, body) {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    return r.json()
+  }
+
+  // ---------- 解码器 ----------
+  function configureDecoder(meta) {
+    lastMeta = meta
+    if (typeof VideoDecoder === 'undefined') {
+      setConn('浏览器无 WebCodecs · 截图模式', 'warn')
+      startPoll()
+      return
+    }
+    $('res').textContent = meta.width + ' × ' + meta.height
+    $('codec').textContent = meta.codec || 'avc'
+    showCanvas()
+    try { decoder?.close() } catch {}
+    // configure() 之后解码器必须先收关键帧，否则 P 帧会抛
+    // "A key frame is required after configure() or flush()".
+    dropUntilKey = true
+    decoder = new VideoDecoder({
+      output(frame) {
+        if (currentFrame) currentFrame.close()
+        currentFrame = frame
+        decCount++
+        if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth
+        if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight
+      },
+      error(e) {
+        const msg = e && e.message ? e.message : String(e)
+        setConn('解码器异常，等关键帧恢复… ' + msg, 'warn')
+        try { decoder.close() } catch {}
+        decoder = null
+        dropUntilKey = true
+        setTimeout(() => { if (!decoder && lastMeta) configureDecoder(lastMeta) }, 500)
+      },
+    })
+    try {
+      decoder.configure({ codec: meta.codec || 'avc1.42e01e', optimizeForLatency: true })
+    } catch (e) {
+      setConn('解码器配置失败: ' + e.message, 'bad')
+    }
+  }
+
+  // ---------- 帧解析：[flags:1][ts:float64 BE:8][H.264 Annex-B] ----------
+  function handleBinary(buffer) {
+    if (!decoder) return
+    try {
+      const view = new DataView(buffer)
+      if (view.byteLength < 10) return
+      const flags = view.getUint8(0)
+      const isKey = (flags & 1) === 1
+      if (dropUntilKey) {
+        if (!isKey) return
+        dropUntilKey = false
+      } else if (decoder.decodeQueueSize > 24) {
+        if (!isKey) { dropUntilKey = true; return }
+        dropUntilKey = false
+      }
+      const timestamp = view.getFloat64(1)
+      const payload = new Uint8Array(buffer, 9)
+      decoder.decode(new EncodedVideoChunk({
+        type: isKey ? 'key' : 'delta',
+        timestamp: Math.max(0, Math.round(timestamp)),
+        data: payload,
+      }))
+    } catch (e) {
+      setConn('送入解码器失败: ' + e.message, 'bad')
+    }
+  }
+
+  // ---------- 渲染循环 ----------
+  let lastRender = 0
+  function renderLoop(now) {
+    requestAnimationFrame(renderLoop)
+    if (now - lastRender < FRAME_INTERVAL) return
+    lastRender = now
+    if (currentFrame) { ctx.drawImage(currentFrame, 0, 0); renCount++ }
+  }
+  requestAnimationFrame(renderLoop)
+
+  setInterval(() => {
+    const now = performance.now()
+    const dt = (now - lastStatAt) / 1000
+    if (dt <= 0) return
+    $('fpsDec').textContent = '解码 ' + (decCount / dt).toFixed(1) + ' fps'
+    $('fpsRen').textContent = '渲染 ' + (renCount / dt).toFixed(1) + ' fps'
+    $('fpsRen').className = 'pill ' + (renCount / dt >= 28 ? 'good' : 'warn')
+    decCount = 0; renCount = 0; lastStatAt = now
+  }, 1000)
+
+  // ---------- 作废旧流 ----------
+  function resetStream(reason) {
+    try { decoder?.close() } catch {}
+    decoder = null
+    lastMeta = null
+    dropUntilKey = true
+    pointerActive = false
+    if (currentFrame) { try { currentFrame.close() } catch {} currentFrame = null }
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    $('res').textContent = '-- × --'
+    $('codec').textContent = '--'
+    setConn(String(reason) + ' · 等待新画面…', 'warn')
+  }
+
+  // ---------- WebSocket ----------
+  function connect(serial) {
+    stopPoll()
+    try { ws?.close() } catch {}
+    try { decoder?.close() } catch {}
+    decoder = null
+    if (currentFrame) { currentFrame.close(); currentFrame = null }
+    currentSerial = serial
+
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+    const url = `${scheme}://${location.host}/stream?serial=${encodeURIComponent(serial)}`
+    setConn('连接中…', '')
+    let sock
+    try {
+      sock = new WebSocket(url)
+    } catch (e) {
+      setConn('WS 创建失败: ' + e.message, 'bad')
+      scheduleReconnect()
+      return
+    }
+    sock.binaryType = 'arraybuffer'
+    ws = sock
+
+    sock.onopen = () => { reconnectDelay = 500; setConn('已连接 · 等待画面', 'good') }
+    sock.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const m = JSON.parse(ev.data)
+          if (m.type === 'meta') {
+            const prev = lastMeta && lastMeta.serial
+            if (prev && m.serial && prev !== m.serial) resetStream(`设备切换 ${prev} → ${m.serial}`)
+            configureDecoder(m)
+          } else if (m.type === 'status' && m.event === 'reset') {
+            resetStream(m.reason || '流已断开')
+          } else if (m.type === 'status' && m.running === false && m.error) {
+            setConn(m.error, 'bad')
+          }
+        } catch {}
+        return
+      }
+      handleBinary(ev.data)
+    }
+    sock.onerror = () => setConn('连接出错，重试中…', 'bad')
+    sock.onclose = () => {
+      if (ws !== sock) return
+      ws = null
+      setConn('已断开，重试中…', 'bad')
+      scheduleReconnect()
+    }
+  }
+
+  function scheduleReconnect() {
+    if (!currentSerial) return
+    setTimeout(() => { if (currentSerial) connect(currentSerial) }, reconnectDelay)
+    reconnectDelay = Math.min(reconnectDelay * 1.6, 8000)
+  }
+
+  function disconnect() {
+    currentSerial = ''
+    reconnectDelay = 500
+    try { ws?.close() } catch {}
+    ws = null
+    stopPoll()
+    resetStream('已停止')
+  }
+
+  // ---------- 截图降级 ----------
+  function startPoll() {
+    if (pollTimer || !currentSerial) return
+    showCanvas()
+    setConn('截图模式 · 约 10fps', 'warn')
+    pollTimer = setInterval(() => {
+      const img = new Image()
+      img.onload = () => {
+        if (canvas.width !== img.naturalWidth) canvas.width = img.naturalWidth
+        if (canvas.height !== img.naturalHeight) canvas.height = img.naturalHeight
+        ctx.drawImage(img, 0, 0)
+      }
+      img.src = `/shot?serial=${encodeURIComponent(currentSerial)}&t=${Date.now()}`
+    }, 100)
+  }
+  function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = 0 } }
+
+  // ---------- 控制 ----------
+  // 协议：{"type":"touch","action":"down"/"up"/"move"/"cancel","x","y"}
+  // 坐标是视频坐标系 0..meta.width / 0..meta.height。
+  // 必须先扣掉 letterbox 黑边再除以 scale，否则画布比视频宽时点哪儿都往右偏。
+  function sendControl(obj) {
+    if (!ws || ws.readyState !== 1) return false
+    try { ws.send(JSON.stringify(obj)); return true } catch { return false }
+  }
+
+  function canvasPoint(ev) {
+    const meta = lastMeta
+    if (!meta) return undefined
+    const vw = Number(meta.width) || 0
+    const vh = Number(meta.height) || 0
+    if (!(vw > 0) || !(vh > 0)) return undefined
+    const rect = canvas.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return undefined
+    const scale = Math.min(rect.width / vw, rect.height / vh)
+    const drawW = vw * scale
+    const drawH = vh * scale
+    const offX = (rect.width - drawW) / 2
+    const offY = (rect.height - drawH) / 2
+    const ix = ev.clientX - rect.left - offX
+    const iy = ev.clientY - rect.top - offY
+    if (ix < 0 || iy < 0 || ix > drawW || iy > drawH) return undefined
+    return { x: Math.round(ix / scale), y: Math.round(iy / scale) }
+  }
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    const p = canvasPoint(ev)
+    if (!p) return
+    pointerActive = true
+    try { canvas.setPointerCapture(ev.pointerId) } catch {}
+    sendControl({ type: 'touch', action: 'down', x: p.x, y: p.y })
+    ev.preventDefault()
+  })
+  canvas.addEventListener('pointermove', (ev) => {
+    if (!pointerActive) return
+    const p = canvasPoint(ev)
+    if (!p) return
+    sendControl({ type: 'touch', action: 'move', x: p.x, y: p.y })
+    ev.preventDefault()
+  })
+  const endPointer = (ev) => {
+    if (!pointerActive) return
+    pointerActive = false
+    const p = canvasPoint(ev)
+    if (p) sendControl({ type: 'touch', action: 'up', x: p.x, y: p.y })
+    ev.preventDefault()
+  }
+  canvas.addEventListener('pointerup', endPointer)
+  canvas.addEventListener('pointercancel', endPointer)
+  canvas.addEventListener('touchstart', (e) => e.preventDefault(), { passive: false })
+  canvas.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false })
+  canvas.addEventListener('wheel', (ev) => {
+    ev.preventDefault()
+    const dir = ev.deltaY < 0 ? 'up' : 'down'
+    sendControl({ type: 'scroll', direction: dir, amount: Math.max(1, Math.round(Math.abs(ev.deltaY) / 100)) })
+  }, { passive: false })
+  document.querySelectorAll('footer [data-key]').forEach((btn) => {
+    btn.addEventListener('click', () => sendControl({ type: 'key', keyCode: Number(btn.dataset.key) }))
+  })
+
+  // ---------- 按钮 ----------
+  $('btnStart').onclick = async () => {
+    const serial = $('devSel').value
+    if (!serial) { setConn('先选设备', 'warn'); return }
+    $('btnStart').disabled = true
+    setConn('启动中…', '')
+    try {
+      const j = await postJson('/api/start', { serial })
+      if (j.ok !== true) { setConn('启动失败: ' + (j.error || '未知'), 'bad'); return }
+      connect(serial)
+    } catch (e) {
+      setConn('启动失败: ' + e.message, 'bad')
+    } finally {
+      $('btnStart').disabled = false
+    }
+  }
+  $('btnStop').onclick = async () => {
+    const serial = $('devSel').value
+    if (!serial) return
+    disconnect()
+    try { await postJson('/api/stop', { serial }) } catch {}
+    setConn('已停止', '')
+    loadDevices()
+  }
+  $('btnReset').onclick = async () => {
+    const serial = currentSerial || $('devSel').value
+    if (!serial) return
+    // 走 WebSocket 更快；没连上就退回 HTTP
+    if (!sendControl({ type: 'resetVideo' })) {
+      try { await postJson('/api/reset', { serial }) } catch {}
+    }
+    setConn('已请求关键帧', 'ok')
+  }
+  $('btnShot').onclick = () => {
+    if (canvas.hidden) return
+    const a = document.createElement('a')
+    a.download = `android-${currentSerial || 'shot'}-${Date.now()}.png`
+    a.href = canvas.toDataURL('image/png')
+    a.click()
+  }
+  $('btnFs').onclick = () => {
+    const el = canvas.hidden ? document.body : canvas
+    if (document.fullscreenElement) document.exitFullscreen()
+    else el.requestFullscreen?.()
+  }
+  $('devSel').onchange = () => {
+    const serial = $('devSel').value
+    if (!serial) return
+    // 换设备：断旧流，起新流
+    disconnect()
+    currentSerial = serial
+  }
+
+  loadDevices()
+  setInterval(loadDevices, 3000)
+})()
+</script>
+</body>
+</html>
