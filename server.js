@@ -436,7 +436,24 @@ process.on('SIGINT', async () => {
   setTimeout(() => process.exit(0), 800)
 })
 
-main().catch((error) => {
-  console.error('启动失败：', error)
-  process.exit(1)
-})
+/**
+ * 只在被直接执行时启动（`node server.js`）。
+ * 被 import 时（自测、依赖探针）不 listen，方便安全加载。
+ */
+const isDirectRun = (() => {
+  try {
+    return process.argv[1] !== undefined &&
+      path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  } catch {
+    return false
+  }
+})()
+
+if (isDirectRun) {
+  main().catch((error) => {
+    console.error('启动失败：', error)
+    process.exit(1)
+  })
+}
+
+export { server, streams, devices, pollDevices, startStream, stopStream }

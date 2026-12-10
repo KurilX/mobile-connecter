@@ -1,9 +1,14 @@
 {
-  "name": "android-multidevice",
+  "name": "mobile-connecter",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "多设备 scrcpy 视频/控制服务：Map<serial, Stream>，每台设备独立一条流，带 stall 自愈",
+  "description": "多设备 scrcpy 视频/控制服务：Map<serial, Stream>，每台设备独立一条流，带 stall 自愈。不依赖任何 DSH 插件。",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test-protocol.mjs && node test-stream.mjs",
+    "probe:deps": "node probe-runner.mjs"
+  },
   "dependencies": {
     "@yume-chan/scrcpy": "3.0.0-beta.5"
   }

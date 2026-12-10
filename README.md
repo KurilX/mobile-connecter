@@ -104,6 +104,46 @@ node test-stream.mjs
 
 两个脚本都不需要设备，纯合成数据驱动。
 
+## 依赖隔离
+
+本项目**完全不依赖任何 DSH 插件**（`dsh-android-tool` / Android 调试面板等）。历史上它起源于从该插件中抽取实现，但抽取后已无任何运行时依赖：不读 `.dsh` 目录、不调插件的 HTTP/WS 路由、不 import 它的代码。
+
+可以用探针实测验证（在模块加载钩子下导入全部源码，记录每一条 resolve 路径）：
+
+```bash
+npm run probe:deps
+```
+
+预期输出：
+
+```
+════════ 依赖隔离验证（模块加载实测）════════
+总计加载 293 条（去重后）
+  node: 内置     8
+  node_modules   281
+  项目自身        4
+  其他            0
+
+──── 是否加载 DSH / .dsh 相关 ────
+✅ 零命中 —— 完全没有触碰 DSH
+
+──── 加载的 npm 包 ────
+   @yume-chan/async
+   @yume-chan/event
+   @yume-chan/no-data-view
+   @yume-chan/scrcpy
+   @yume-chan/stream-extra
+   @yume-chan/struct
+```
+
+运行时的外部依赖只有三样：
+
+1. **Node.js ≥ 20**（`node:` 内置模块）
+2. **npm 依赖 1 个** —— `@yume-chan/scrcpy`（其传递依赖 5 个 `@yume-chan/*` 工具包）
+3. **adb** —— 系统已安装，或 `--adb` / `ADB_PATH` 指定
+
+另外验证过：把项目复制到一个完全独立于 DSH 的临时目录、`npm install` 后可直接 `node server.js` 独立启动，`/healthz` 正常返回。
+
 ## 已知限制
 
 - **静止画面到不了 30fps** —— scrcpy 的设计是画面不变就不发帧，`max_fps=30` 只是上限不是保证。实测静止约 12fps、运动峰值约 22fps。这不是 bug，改协议也解决不了（要恒定帧率得用补重复帧的方案，那需要桌面合成器）。
