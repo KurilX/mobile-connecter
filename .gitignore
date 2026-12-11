@@ -7,13 +7,18 @@ vendor/adb.exe
 vendor/AdbWinApi.dll
 vendor/AdbWinUsbApi.dll
 
-# 运行时产物
-*.log
-mc-*.log
-screenshot*.png
-acceptance*.png
-page_control*.png
-verify_phone*.png
+# 运行时产物（只忽略仓库根目录下的临时截图，docs/ 里的保留）
+/*.log
+/verify-*.png
+/probe-*.png
+/acceptance*.png
+/page_control*.png
+/verify_phone*.png
+/screenshot*.png
+
+# 明确保留 docs/ 下的截图（上面的 / 锚定只作用于根目录，这里再加一层保险）
+!docs/
+!docs/**
 
 # 系统/编辑器
 .DS_Store

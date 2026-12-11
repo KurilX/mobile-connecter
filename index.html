@@ -127,6 +127,10 @@
   function showCanvas() { empty.hidden = true; canvas.hidden = false }
 
   // ---------- 设备列表 ----------
+  // 除了刷新下拉列表，还负责「自动订阅」：页面打开时如果某台设备已经有运行中的流，
+  // 直接接上，不需要用户再点一次「启动流」（否则会看到「未连接」但服务端明明在推帧）。
+  let autoAttachTried = false
+
   async function loadDevices() {
     try {
       const r = await fetch('/api/devices', { cache: 'no-store' })
@@ -148,6 +152,20 @@
         sel.appendChild(opt)
       }
       if (prev && online.some((d) => d.serial === prev)) sel.value = prev
+
+      // 自动订阅：只做一次，且用户当前没有连接时才做。
+      // 场景：服务端已经在推某台设备的流（比如上一轮点过启动流），
+      // 新开页面不应该显示「未连接」空等。
+      if (!autoAttachTried && !ws) {
+        autoAttachTried = true
+        const running = online.find((d) => d.stream && d.stream.running)
+        if (running) {
+          sel.value = running.serial
+          currentSerial = running.serial
+          setConn('发现运行中的流，正在接上…', 'ok')
+          connect(running.serial)
+        }
+      }
     } catch (e) {
       setConn('设备列表失败: ' + e.message, 'bad')
     }

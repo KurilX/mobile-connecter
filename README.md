@@ -4,6 +4,26 @@
 
 零框架依赖（只有 `@yume-chan/scrcpy` 用于控制消息序列化），纯 Node + 原生 WebSocket + WebCodecs。
 
+![界面截图](docs/screenshot.png)
+
+## 快速开始（Windows）
+
+**双击 `start.bat`** 即可。脚本会自动完成环境检查、依赖安装、adb 探测、端口检查和浏览器打开。
+
+```bat
+start.bat          :: 默认端口 8890
+start.bat 8891     :: 指定端口
+```
+
+需先装 [Node.js](https://nodejs.org/) 20+ 和 [adb](https://developer.android.com/tools/releases/platform-tools)。
+
+手动启动（任意平台）：
+
+```bash
+npm install
+node server.js
+```
+
 ## 为什么不是直接用 scrcpy 插件
 
 现成的 DSH 插件（`dsh-android-tool`）是**单例流**：`this.stream` 只有一个实例，换设备不换流，导致 `selectedSerial` 和 `stream.serial` 不同步 —— 这就是「拔掉板子换成手机后，画面还卡在板子上」的根因。
@@ -15,12 +35,29 @@
 | 特性 | 说明 |
 |---|---|
 | **多设备并行** | 每台设备独立 `Stream` 实例，互不干扰；3 秒轮询自动清理掉线设备的流 |
+| **掉线防误杀** | `adb devices` 有瞬时空窗，必须连续 3 次缺席才认定设备真掉线 |
 | **环形缓冲** | `ByteQueue` 替代 `Buffer.concat` 的 O(n²) 写法 |
 | **stall 自愈** | 4 秒收不到帧 → 强制 `resetVideo` 逼关键帧；6 秒仍无 → 整条流重启 |
 | **GOP 缓存** | 新客户端连上先回放整段 GOP（关键帧起），不会抛 `A key frame is required` |
+| **自动订阅** | 页面打开时若已有运行中的流，直接接上，不用手动再点一次 |
 | **实时控制** | 点按 / 拖动滑动 / 滚轮 / 遥控按键，走 scrcpy control 通道（约 20–30ms 往返） |
 | **截图降级** | 视频不可用时退回 `adb exec-out screencap` |
 | **零 native 依赖** | WebCodecs 硬解，不需要 ffmpeg / 原生解码库 |
+
+## 实测数据
+
+在 Redmi 23049RAD8C（Android 13，1080×2400）上实测：
+
+| 项 | 结果 |
+|---|---|
+| 出帧 | **30.6 fps**（`max_size=720`，运动画面） |
+| 分辨率 | 324×720（`max_size=720` 按屏幕比例缩放） |
+| 编码 | `avc1.64001f`（H.264 High） |
+| 控制延迟 | scrcpy control 通道，点按/滑动均生效 |
+| 拔线恢复 | 杀掉设备端 scrcpy-server → 3 秒内检测到 `running=false`，重启后新 socket 正常出帧 |
+
+![实测截图](docs/screenshot.png)
+
 
 ## 环境要求
 
@@ -29,16 +66,20 @@
 - **一台 Android 设备**，开启 USB 调试或无线调试
 - **Chromium 系浏览器**（需要 WebCodecs）
 
-## 快速开始
+## 开发脚本
 
-```bash
-npm install
-node server.js
-```
+| 命令 | 作用 |
+|---|---|
+| `node server.js` | 启动服务 |
+| `npm test` | 协议与流解析自测（不需要设备） |
+| `npm run probe:deps` | 证明不依赖 DSH 插件的模块加载探针 |
+| `node cdp-shot.mjs <url> <out.png> [ms]` | 用 CDP 真实时间截图并统计画布非黑像素比例 |
 
-打开 http://127.0.0.1:8890 ，下拉选设备 → 点「启动流」。
+> `cdp-shot.mjs` 存在的原因：`chrome --headless --screenshot --virtual-time-budget`
+> 会在**虚拟时钟**里快进页面，而视频帧按**真实时间**到达，采样会假黑屏。
+> 用真实等待才能测准。
 
-### 命令行参数
+## 命令行参数
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -84,6 +125,8 @@ node server.js
 ## 目录结构
 
 ```
+start.bat        Windows 一键启动壳（纯 ASCII，中文提示交给 bootstrap.mjs）
+bootstrap.mjs    启动引导：环境检查 → 依赖安装 → adb 探测 → 端口检查 → 开浏览器
 protocol.js      纯函数：codec/session/帧头/AnnexB/SPS-PPS 解析 + ByteQueue
 ws.js            零依赖 WebSocket 帧编解码
 stream.js        单设备 Stream：视频接收 + 控制 + GOP 缓存 + stall watchdog
@@ -91,9 +134,19 @@ server.js        Map<serial, Stream> + 设备轮询 + HTTP/WS 路由
 index.html       浏览器控制台
 test-protocol.mjs  protocol.js 自测（含 ByteQueue 等价性与性能对照）
 test-stream.mjs    stream.js 自测（含环形缓冲别名回归）
+probe-runner.mjs   依赖隔离探针（证明不依赖 DSH 插件）
+probe-hooks.mjs    探针的 ESM resolve 钩子（写文件，跨线程通信）
+cdp-shot.mjs      CDP 真实时间截图 + 画布非黑像素统计
+docs/
+  screenshot.png  实测界面截图
 vendor/
   scrcpy-server  Genymobile scrcpy server（Apache-2.0，必需）
 ```
+
+> `start.bat` 为什么是纯 ASCII：`cmd.exe` 按 OEM 码页（zh-CN 上是 GBK）逐字节
+> 解析 .bat，UTF-8 中文会被拆成破碎命令（实测报「'安装失败' 不是内部或外部命令」）。
+> `chcp 65001` 只改输出码页，救不了文件解析本身。所以中文提示全部由 Node 输出。
+
 
 ## 自测
 

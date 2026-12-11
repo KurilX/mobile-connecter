@@ -166,6 +166,19 @@ async function stopStream(serial, reason = '手动停止') {
   return { ok: true }
 }
 
+/**
+ * 连续缺席计数：serial → 连续多少次轮询没看到它。
+ *
+ * 为什么要这个：`adb devices` 会因为 adb server 重启、scrcpy-server 重新拉起、
+ * USB 供电抖动等原因出现**瞬时空窗**（一次轮询看不到设备、下一次又回来了）。
+ * 只凭一次缺席就杀流会造成误杀 —— 实测见过「手机根本没拔，流却被移除，
+ * 12 秒后又自己建回来」。
+ *
+ * 所以必须连续 MISS_THRESHOLD 次缺席才认定设备真的掉了。
+ */
+const missCount = new Map()
+const MISS_THRESHOLD = 3
+
 /** 轮询设备列表；掉线的设备自动停流。 */
 async function pollDevices() {
   const result = await runAdbGlobal(['devices', '-l'])
@@ -177,19 +190,34 @@ async function pollDevices() {
   for (const d of devices) deviceInfo.set(d.serial, d)
 
   const online = new Set(devices.filter((d) => d.state === 'device').map((d) => d.serial))
-  // 设备掉了 → 停掉它的流（这正是「拔线后画面还卡在旧设备上」的修复）
-  for (const serial of [...streams.keys()]) {
-    if (!online.has(serial)) {
-      warn(`设备 ${serial} 已掉线，自动停流`)
-      await stopStream(serial, '设备已断开')
-    }
-  }
-  // 在线但状态不是 device（unauthorized / offline）也要停
+
   for (const serial of [...streams.keys()]) {
     const d = devices.find((x) => x.serial === serial)
-    if (d !== undefined && d.state !== 'device') {
+    const present = online.has(serial)
+    const badState = d !== undefined && d.state !== 'device'
+
+    if (present) {
+      // 回来了：清零缺席计数
+      missCount.delete(serial)
+      continue
+    }
+
+    const n = (missCount.get(serial) ?? 0) + 1
+    missCount.set(serial, n)
+
+    if (n < MISS_THRESHOLD) {
+      // 还在容忍窗口内：不清流，只是打个日志
+      warn(`设备 ${serial} 暂不可见（${n}/${MISS_THRESHOLD}），先不动它的流`)
+      continue
+    }
+
+    missCount.delete(serial)
+    if (badState) {
       warn(`设备 ${serial} 状态为 ${d.state}，停流`)
       await stopStream(serial, `设备状态 ${d.state}`)
+    } else {
+      warn(`设备 ${serial} 连续 ${MISS_THRESHOLD} 次不可见，认定已断开，停流`)
+      await stopStream(serial, '设备已断开')
     }
   }
 }
